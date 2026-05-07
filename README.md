@@ -47,12 +47,11 @@ Depends on [github.com/opentalon/opentalon](https://github.com/opentalon/opental
 
 **Qwen Guard categories:** `Violent`, `Non-violent Illegal Acts`, `Sexual Content or Sexual Acts`, `PII`, `Suicide & Self-Harm`, `Unethical Acts`, `Politically Sensitive Topics`, `Copyright Violation`, `Jailbreak`
 
-## Build and test
+## Development
 
-```bash
-make build   # → binary named "guard-llm-plugin" (or set BINARY_NAME)
-make test    # go test ./...
-make lint    # golangci-lint run
+```sh
+go build ./...
+go test -race -count=1 -v ./...
 ```
 
 ## Config (in OpenTalon config.yaml)
