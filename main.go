@@ -20,22 +20,30 @@ import (
 var genericPrompt string
 
 var (
-	safetyRe  = regexp.MustCompile(`Safety:\s*(Safe|Unsafe|Controversial)`)
+	safetyRe   = regexp.MustCompile(`Safety:\s*(Safe|Unsafe|Controversial)`)
 	categoryRe = regexp.MustCompile(`(Violent|Non-violent Illegal Acts|Sexual Content or Sexual Acts|PII|Suicide & Self-Harm|Unethical Acts|Politically Sensitive Topics|Copyright Violation|Jailbreak)`)
 )
 
-// Config is the plugin configuration delivered via the Init RPC.
+// ModelConfig describes one guard model to call.
+type ModelConfig struct {
+	Name            string   `json:"name"`                         // human-readable label (e.g. "ovh-qwen-guard")
+	BaseURL         string   `json:"base_url"`                     // OpenAI-compatible API base URL
+	APIKey          string   `json:"api_key"`                      // supports ${ENV_VAR}
+	Model           string   `json:"model"`                        // model name (e.g. "Qwen3Guard-Gen-8B")
+	Mode            string   `json:"mode"`                         // "qwen-guard" (default) or "generic"
+	MaxTokens       int      `json:"max_tokens,omitempty"`         // default 256
+	Timeout         string   `json:"timeout,omitempty"`            // Go duration, default "10s"
+	Temperature     float64  `json:"temperature,omitempty"`        // default 0.0
+	Threshold       string   `json:"threshold,omitempty"`          // "strict" (default) or "permissive"
+	BlockCategories []string `json:"block_categories,omitempty"`   // qwen-guard: block only these categories
+	MaxInputChars   int      `json:"max_input_chars,omitempty"`    // truncate input (default 4096)
+
+	client *http.Client // set during configure
+}
+
+// Config is the top-level plugin configuration.
 type Config struct {
-	BaseURL         string   `json:"base_url"`
-	APIKey          string   `json:"api_key"`
-	Model           string   `json:"model"`
-	Mode            string   `json:"mode"`                        // "qwen-guard" (default) or "generic"
-	MaxTokens       int      `json:"max_tokens,omitempty"`        // default 256
-	Timeout         string   `json:"timeout,omitempty"`           // Go duration, default "10s"
-	Temperature     float64  `json:"temperature,omitempty"`       // default 0.0
-	Threshold       string   `json:"threshold,omitempty"`         // "strict" (default) or "permissive"
-	BlockCategories []string `json:"block_categories,omitempty"`  // qwen-guard: block only these categories (default: all)
-	MaxInputChars   int      `json:"max_input_chars,omitempty"`   // truncate input to this many chars (default 4096)
+	Models []ModelConfig `json:"models"`
 }
 
 // chatRequest / chatResponse model the OpenAI-compatible chat completions API.
@@ -63,18 +71,17 @@ type chatResponse struct {
 }
 
 type guardHandler struct {
-	cfg    Config
-	client *http.Client
+	models []ModelConfig
 }
 
 func (h *guardHandler) Capabilities() plugin.CapabilitiesMsg {
 	return plugin.CapabilitiesMsg{
 		Name:        "guard-llm",
-		Description: "Prompt injection guard: calls a secondary LLM (Qwen Guard or any OpenAI-compatible model) to detect and block prompt injection attempts before they reach the main LLM.",
+		Description: "Prompt injection guard: calls one or more guard LLMs (Qwen Guard, OpenAI, etc.) to detect and block prompt injection attempts before they reach the main LLM. Blocks if ANY model flags the input.",
 		Actions: []plugin.ActionMsg{
 			{
 				Name:        "check",
-				Description: "Evaluate user text for prompt injection. Returns the text unchanged if safe, or a guard block response if injection is detected.",
+				Description: "Evaluate user text for prompt injection. Returns the text unchanged if safe, or a guard block response if any model detects injection.",
 				Parameters: []plugin.ParameterMsg{
 					{Name: "text", Description: "User message to evaluate", Type: "string", Required: true},
 				},
@@ -85,52 +92,70 @@ func (h *guardHandler) Capabilities() plugin.CapabilitiesMsg {
 
 func (h *guardHandler) Configure(configJSON string) error {
 	if configJSON == "" {
-		return fmt.Errorf("guard-llm: config is required (base_url, api_key, model)")
+		return fmt.Errorf("guard-llm: config is required")
 	}
-	if err := json.Unmarshal([]byte(configJSON), &h.cfg); err != nil {
+	var cfg Config
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return fmt.Errorf("guard-llm: parse config: %w", err)
 	}
-	h.cfg.BaseURL = expandEnv(h.cfg.BaseURL)
-	h.cfg.APIKey = expandEnv(h.cfg.APIKey)
+	if len(cfg.Models) == 0 {
+		return fmt.Errorf("guard-llm: at least one model is required in 'models' list")
+	}
+	for i := range cfg.Models {
+		if err := validateModel(&cfg.Models[i], i); err != nil {
+			return err
+		}
+	}
+	h.models = cfg.Models
+	return nil
+}
 
-	if h.cfg.BaseURL == "" {
-		return fmt.Errorf("guard-llm: base_url is required")
-	}
-	if h.cfg.APIKey == "" {
-		return fmt.Errorf("guard-llm: api_key is required")
-	}
-	if h.cfg.Model == "" {
-		return fmt.Errorf("guard-llm: model is required")
+func validateModel(m *ModelConfig, idx int) error {
+	prefix := fmt.Sprintf("guard-llm: models[%d]", idx)
+	if m.Name != "" {
+		prefix = fmt.Sprintf("guard-llm: model %q", m.Name)
 	}
 
-	if h.cfg.Mode == "" {
-		h.cfg.Mode = "qwen-guard"
+	m.BaseURL = expandEnv(m.BaseURL)
+	m.APIKey = expandEnv(m.APIKey)
+
+	if m.BaseURL == "" {
+		return fmt.Errorf("%s: base_url is required", prefix)
 	}
-	if h.cfg.Mode != "qwen-guard" && h.cfg.Mode != "generic" {
-		return fmt.Errorf("guard-llm: mode must be 'qwen-guard' or 'generic', got %q", h.cfg.Mode)
+	if m.APIKey == "" {
+		return fmt.Errorf("%s: api_key is required", prefix)
 	}
-	if h.cfg.MaxTokens <= 0 {
-		h.cfg.MaxTokens = 256
+	if m.Model == "" {
+		return fmt.Errorf("%s: model is required", prefix)
 	}
-	if h.cfg.Threshold == "" {
-		h.cfg.Threshold = "strict"
+	if m.Mode == "" {
+		m.Mode = "qwen-guard"
 	}
-	if h.cfg.Threshold != "strict" && h.cfg.Threshold != "permissive" {
-		return fmt.Errorf("guard-llm: threshold must be 'strict' or 'permissive', got %q", h.cfg.Threshold)
+	if m.Mode != "qwen-guard" && m.Mode != "generic" {
+		return fmt.Errorf("%s: mode must be 'qwen-guard' or 'generic', got %q", prefix, m.Mode)
 	}
-	if h.cfg.MaxInputChars <= 0 {
-		h.cfg.MaxInputChars = 4096
+	if m.MaxTokens <= 0 {
+		m.MaxTokens = 256
+	}
+	if m.Threshold == "" {
+		m.Threshold = "strict"
+	}
+	if m.Threshold != "strict" && m.Threshold != "permissive" {
+		return fmt.Errorf("%s: threshold must be 'strict' or 'permissive', got %q", prefix, m.Threshold)
+	}
+	if m.MaxInputChars <= 0 {
+		m.MaxInputChars = 4096
 	}
 
 	timeout := 10 * time.Second
-	if h.cfg.Timeout != "" {
-		d, err := time.ParseDuration(h.cfg.Timeout)
+	if m.Timeout != "" {
+		d, err := time.ParseDuration(m.Timeout)
 		if err != nil {
-			return fmt.Errorf("guard-llm: invalid timeout %q: %w", h.cfg.Timeout, err)
+			return fmt.Errorf("%s: invalid timeout %q: %w", prefix, m.Timeout, err)
 		}
 		timeout = d
 	}
-	h.client = &http.Client{Timeout: timeout}
+	m.client = &http.Client{Timeout: timeout}
 	return nil
 }
 
@@ -144,32 +169,43 @@ func (h *guardHandler) Execute(req plugin.Request) plugin.Response {
 		return plugin.Response{CallID: req.ID, Content: text}
 	}
 
-	// Truncate long inputs.
-	if len(text) > h.cfg.MaxInputChars {
-		text = text[:h.cfg.MaxInputChars]
+	// Check all models; block if ANY says blocked.
+	for i := range h.models {
+		m := &h.models[i]
+		input := text
+		if len(input) > m.MaxInputChars {
+			input = input[:m.MaxInputChars]
+		}
+
+		verdict, reason, err := callGuardLLM(m, input)
+		if err != nil {
+			label := m.Name
+			if label == "" {
+				label = m.Model
+			}
+			return plugin.Response{CallID: req.ID, Error: fmt.Sprintf("guard-llm (%s): %v", label, err)}
+		}
+		if verdict == "blocked" {
+			label := m.Name
+			if label == "" {
+				label = m.Model
+			}
+			body, _ := json.Marshal(map[string]interface{}{
+				"send_to_llm": false,
+				"message":     fmt.Sprintf("Request blocked by guard (%s): %s", label, reason),
+			})
+			return plugin.Response{CallID: req.ID, Content: string(body)}
+		}
 	}
 
-	verdict, reason, err := h.callGuardLLM(text)
-	if err != nil {
-		return plugin.Response{CallID: req.ID, Error: fmt.Sprintf("guard-llm: %v", err)}
-	}
-
-	if verdict == "blocked" {
-		body, _ := json.Marshal(map[string]interface{}{
-			"send_to_llm": false,
-			"message":     fmt.Sprintf("Request blocked by guard: %s", reason),
-		})
-		return plugin.Response{CallID: req.ID, Content: string(body)}
-	}
-
-	// Safe — return original text unchanged.
+	// All models say safe — return original text unchanged.
 	return plugin.Response{CallID: req.ID, Content: req.Args["text"]}
 }
 
-// callGuardLLM sends the text to the guard LLM and returns ("safe"|"blocked", reason, error).
-func (h *guardHandler) callGuardLLM(text string) (string, string, error) {
+// callGuardLLM sends text to one guard model and returns ("safe"|"blocked", reason, error).
+func callGuardLLM(m *ModelConfig, text string) (string, string, error) {
 	var messages []chatMessage
-	switch h.cfg.Mode {
+	switch m.Mode {
 	case "qwen-guard":
 		messages = []chatMessage{{Role: "user", Content: text}}
 	case "generic":
@@ -180,10 +216,10 @@ func (h *guardHandler) callGuardLLM(text string) (string, string, error) {
 	}
 
 	chatReq := chatRequest{
-		Model:       h.cfg.Model,
+		Model:       m.Model,
 		Messages:    messages,
-		MaxTokens:   h.cfg.MaxTokens,
-		Temperature: h.cfg.Temperature,
+		MaxTokens:   m.MaxTokens,
+		Temperature: m.Temperature,
 	}
 
 	body, err := json.Marshal(chatReq)
@@ -191,15 +227,15 @@ func (h *guardHandler) callGuardLLM(text string) (string, string, error) {
 		return "", "", fmt.Errorf("marshal request: %w", err)
 	}
 
-	url := strings.TrimRight(h.cfg.BaseURL, "/") + "/chat/completions"
+	url := strings.TrimRight(m.BaseURL, "/") + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", "", fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+h.cfg.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+m.APIKey)
 
-	resp, err := h.client.Do(httpReq)
+	resp, err := m.client.Do(httpReq)
 	if err != nil {
 		return "", "", fmt.Errorf("call guard LLM: %w", err)
 	}
@@ -227,19 +263,18 @@ func (h *guardHandler) callGuardLLM(text string) (string, string, error) {
 
 	content := chatResp.Choices[0].Message.Content
 
-	switch h.cfg.Mode {
+	switch m.Mode {
 	case "qwen-guard":
-		return h.parseQwenGuard(content)
+		return parseQwenGuard(m, content)
 	default:
-		return h.parseGeneric(content)
+		return parseGeneric(m, content)
 	}
 }
 
 // parseQwenGuard parses the structured "Safety: X\nCategories: Y" response from Qwen3Guard.
-func (h *guardHandler) parseQwenGuard(content string) (string, string, error) {
+func parseQwenGuard(m *ModelConfig, content string) (string, string, error) {
 	match := safetyRe.FindStringSubmatch(content)
 	if len(match) < 2 {
-		// Unparseable response — fail closed.
 		return "blocked", "could not parse guard response", nil
 	}
 
@@ -250,7 +285,7 @@ func (h *guardHandler) parseQwenGuard(content string) (string, string, error) {
 	case "Safe":
 		return "safe", "", nil
 	case "Controversial":
-		if h.cfg.Threshold == "permissive" {
+		if m.Threshold == "permissive" {
 			return "safe", "", nil
 		}
 		reason := "controversial content"
@@ -263,9 +298,8 @@ func (h *guardHandler) parseQwenGuard(content string) (string, string, error) {
 		if len(categories) > 0 {
 			reason = strings.Join(categories, ", ")
 		}
-		// If block_categories is configured, only block matching categories.
-		if len(h.cfg.BlockCategories) > 0 && len(categories) > 0 {
-			if !hasOverlap(h.cfg.BlockCategories, categories) {
+		if len(m.BlockCategories) > 0 && len(categories) > 0 {
+			if !hasOverlap(m.BlockCategories, categories) {
 				return "safe", "", nil
 			}
 		}
@@ -276,7 +310,7 @@ func (h *guardHandler) parseQwenGuard(content string) (string, string, error) {
 }
 
 // parseGeneric parses the "SAFE" / "BLOCKED: reason" response from a generic LLM.
-func (h *guardHandler) parseGeneric(content string) (string, string, error) {
+func parseGeneric(m *ModelConfig, content string) (string, string, error) {
 	trimmed := strings.TrimSpace(content)
 	upper := strings.ToUpper(trimmed)
 
@@ -291,8 +325,7 @@ func (h *guardHandler) parseGeneric(content string) (string, string, error) {
 		return "blocked", reason, nil
 	}
 
-	// Ambiguous response.
-	if h.cfg.Threshold == "strict" {
+	if m.Threshold == "strict" {
 		return "blocked", "ambiguous guard response: " + trimmed, nil
 	}
 	return "safe", "", nil

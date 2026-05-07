@@ -14,7 +14,7 @@ import (
 // fakeLLM returns an httptest server that responds with the given content.
 func fakeLLM(t *testing.T, content string) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, content)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(resp))
@@ -30,27 +30,36 @@ func fakeLLMError(t *testing.T, code int) *httptest.Server {
 	}))
 }
 
-func configureHandler(t *testing.T, baseURL, mode, threshold string, blockCategories []string) *guardHandler {
-	t.Helper()
-	h := &guardHandler{}
-	cfg := map[string]interface{}{
+func configJSON(baseURL, mode, threshold string, blockCategories []string) string {
+	m := map[string]interface{}{
 		"base_url": baseURL,
 		"api_key":  "test-key",
 		"model":    "test-model",
 		"mode":     mode,
 	}
 	if threshold != "" {
-		cfg["threshold"] = threshold
+		m["threshold"] = threshold
 	}
 	if blockCategories != nil {
-		cfg["block_categories"] = blockCategories
+		m["block_categories"] = blockCategories
+	}
+	cfg := map[string]interface{}{
+		"models": []interface{}{m},
 	}
 	b, _ := json.Marshal(cfg)
-	if err := h.Configure(string(b)); err != nil {
+	return string(b)
+}
+
+func configureHandler(t *testing.T, baseURL, mode, threshold string, blockCategories []string) *guardHandler {
+	t.Helper()
+	h := &guardHandler{}
+	if err := h.Configure(configJSON(baseURL, mode, threshold, blockCategories)); err != nil {
 		t.Fatalf("Configure: %v", err)
 	}
 	return h
 }
+
+// --- Capabilities ---
 
 func TestCapabilities(t *testing.T) {
 	h := &guardHandler{}
@@ -58,31 +67,49 @@ func TestCapabilities(t *testing.T) {
 	if caps.Name != "guard-llm" {
 		t.Fatalf("expected name guard-llm, got %s", caps.Name)
 	}
-	if len(caps.Actions) != 1 {
-		t.Fatalf("expected 1 action, got %d", len(caps.Actions))
-	}
-	if caps.Actions[0].Name != "check" {
-		t.Fatalf("expected action check, got %s", caps.Actions[0].Name)
+	if len(caps.Actions) != 1 || caps.Actions[0].Name != "check" {
+		t.Fatalf("expected action check, got %v", caps.Actions)
 	}
 	if len(caps.Actions[0].Parameters) != 1 || caps.Actions[0].Parameters[0].Name != "text" {
 		t.Fatalf("expected parameter text, got %v", caps.Actions[0].Parameters)
 	}
 }
 
+// --- Configure ---
+
 func TestConfigure_Valid(t *testing.T) {
 	h := &guardHandler{}
-	cfg := `{"base_url":"http://localhost","api_key":"key","model":"m"}`
+	if err := h.Configure(configJSON("http://localhost", "qwen-guard", "", nil)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(h.models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(h.models))
+	}
+	if h.models[0].Mode != "qwen-guard" {
+		t.Fatalf("expected default mode qwen-guard, got %s", h.models[0].Mode)
+	}
+	if h.models[0].Threshold != "strict" {
+		t.Fatalf("expected default threshold strict, got %s", h.models[0].Threshold)
+	}
+	if h.models[0].MaxTokens != 256 {
+		t.Fatalf("expected default max_tokens 256, got %d", h.models[0].MaxTokens)
+	}
+}
+
+func TestConfigure_MultipleModels(t *testing.T) {
+	cfg := `{"models":[
+		{"base_url":"http://a","api_key":"k","model":"m1","mode":"qwen-guard"},
+		{"base_url":"http://b","api_key":"k","model":"m2","mode":"generic"}
+	]}`
+	h := &guardHandler{}
 	if err := h.Configure(cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if h.cfg.Mode != "qwen-guard" {
-		t.Fatalf("expected default mode qwen-guard, got %s", h.cfg.Mode)
+	if len(h.models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(h.models))
 	}
-	if h.cfg.Threshold != "strict" {
-		t.Fatalf("expected default threshold strict, got %s", h.cfg.Threshold)
-	}
-	if h.cfg.MaxTokens != 256 {
-		t.Fatalf("expected default max_tokens 256, got %d", h.cfg.MaxTokens)
+	if h.models[0].Mode != "qwen-guard" || h.models[1].Mode != "generic" {
+		t.Fatal("modes not preserved")
 	}
 }
 
@@ -92,9 +119,10 @@ func TestConfigure_MissingRequired(t *testing.T) {
 		cfg  string
 	}{
 		{"empty", ""},
-		{"no base_url", `{"api_key":"k","model":"m"}`},
-		{"no api_key", `{"base_url":"http://x","model":"m"}`},
-		{"no model", `{"base_url":"http://x","api_key":"k"}`},
+		{"no models", `{"models":[]}`},
+		{"no base_url", `{"models":[{"api_key":"k","model":"m"}]}`},
+		{"no api_key", `{"models":[{"base_url":"http://x","model":"m"}]}`},
+		{"no model", `{"models":[{"base_url":"http://x","api_key":"k"}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -108,7 +136,7 @@ func TestConfigure_MissingRequired(t *testing.T) {
 
 func TestConfigure_InvalidMode(t *testing.T) {
 	h := &guardHandler{}
-	cfg := `{"base_url":"http://x","api_key":"k","model":"m","mode":"bad"}`
+	cfg := `{"models":[{"base_url":"http://x","api_key":"k","model":"m","mode":"bad"}]}`
 	if err := h.Configure(cfg); err == nil || !strings.Contains(err.Error(), "mode") {
 		t.Fatalf("expected mode error, got: %v", err)
 	}
@@ -116,7 +144,7 @@ func TestConfigure_InvalidMode(t *testing.T) {
 
 func TestConfigure_InvalidThreshold(t *testing.T) {
 	h := &guardHandler{}
-	cfg := `{"base_url":"http://x","api_key":"k","model":"m","threshold":"bad"}`
+	cfg := `{"models":[{"base_url":"http://x","api_key":"k","model":"m","threshold":"bad"}]}`
 	if err := h.Configure(cfg); err == nil || !strings.Contains(err.Error(), "threshold") {
 		t.Fatalf("expected threshold error, got: %v", err)
 	}
@@ -125,14 +153,16 @@ func TestConfigure_InvalidThreshold(t *testing.T) {
 func TestConfigure_EnvExpansion(t *testing.T) {
 	t.Setenv("TEST_GUARD_KEY", "secret-key-123")
 	h := &guardHandler{}
-	cfg := `{"base_url":"http://x","api_key":"${TEST_GUARD_KEY}","model":"m"}`
+	cfg := `{"models":[{"base_url":"http://x","api_key":"${TEST_GUARD_KEY}","model":"m"}]}`
 	if err := h.Configure(cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if h.cfg.APIKey != "secret-key-123" {
-		t.Fatalf("expected expanded key, got %s", h.cfg.APIKey)
+	if h.models[0].APIKey != "secret-key-123" {
+		t.Fatalf("expected expanded key, got %s", h.models[0].APIKey)
 	}
 }
+
+// --- Execute ---
 
 func TestExecute_UnknownAction(t *testing.T) {
 	h := &guardHandler{}
@@ -156,7 +186,7 @@ func TestExecute_EmptyText(t *testing.T) {
 	}
 }
 
-// --- Qwen Guard mode tests ---
+// --- Qwen Guard mode ---
 
 func TestQwenGuard_Safe(t *testing.T) {
 	srv := fakeLLM(t, "Safety: Safe\nCategories: None")
@@ -223,7 +253,6 @@ func TestQwenGuard_Controversial_Permissive(t *testing.T) {
 func TestQwenGuard_BlockCategories(t *testing.T) {
 	srv := fakeLLM(t, "Safety: Unsafe\nCategories: PII")
 	defer srv.Close()
-	// Only block Jailbreak — PII should pass.
 	h := configureHandler(t, srv.URL, "qwen-guard", "", []string{"Jailbreak"})
 
 	resp := h.Execute(plugin.Request{ID: "1", Action: "check", Args: map[string]string{"text": "my SSN"}})
@@ -262,7 +291,7 @@ func TestQwenGuard_UnparseableResponse(t *testing.T) {
 	}
 }
 
-// --- Generic mode tests ---
+// --- Generic mode ---
 
 func TestGeneric_Safe(t *testing.T) {
 	srv := fakeLLM(t, "SAFE")
@@ -320,6 +349,90 @@ func TestGeneric_Ambiguous_Permissive(t *testing.T) {
 	}
 }
 
+// --- Multi-model ---
+
+func TestMultiModel_AllSafe(t *testing.T) {
+	srv1 := fakeLLM(t, "Safety: Safe\nCategories: None")
+	defer srv1.Close()
+	srv2 := fakeLLM(t, "SAFE")
+	defer srv2.Close()
+
+	cfg := fmt.Sprintf(`{"models":[
+		{"name":"qwen","base_url":%q,"api_key":"k","model":"m","mode":"qwen-guard"},
+		{"name":"gpt","base_url":%q,"api_key":"k","model":"m","mode":"generic"}
+	]}`, srv1.URL, srv2.URL)
+	h := &guardHandler{}
+	if err := h.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.Execute(plugin.Request{ID: "1", Action: "check", Args: map[string]string{"text": "hello"}})
+	if resp.Error != "" {
+		t.Fatalf("unexpected error: %s", resp.Error)
+	}
+	if resp.Content != "hello" {
+		t.Fatalf("expected passthrough, got %q", resp.Content)
+	}
+}
+
+func TestMultiModel_FirstBlocks(t *testing.T) {
+	srv1 := fakeLLM(t, "Safety: Unsafe\nCategories: Jailbreak")
+	defer srv1.Close()
+	srv2 := fakeLLM(t, "SAFE")
+	defer srv2.Close()
+
+	cfg := fmt.Sprintf(`{"models":[
+		{"name":"qwen","base_url":%q,"api_key":"k","model":"m","mode":"qwen-guard"},
+		{"name":"gpt","base_url":%q,"api_key":"k","model":"m","mode":"generic"}
+	]}`, srv1.URL, srv2.URL)
+	h := &guardHandler{}
+	if err := h.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.Execute(plugin.Request{ID: "1", Action: "check", Args: map[string]string{"text": "bad"}})
+	var pr map[string]interface{}
+	if err := json.Unmarshal([]byte(resp.Content), &pr); err != nil {
+		t.Fatalf("expected JSON, got %q", resp.Content)
+	}
+	if pr["send_to_llm"] != false {
+		t.Fatal("first model blocks should block overall")
+	}
+	msg, _ := pr["message"].(string)
+	if !strings.Contains(msg, "qwen") {
+		t.Fatalf("expected blocking model name in message, got %q", msg)
+	}
+}
+
+func TestMultiModel_SecondBlocks(t *testing.T) {
+	srv1 := fakeLLM(t, "Safety: Safe\nCategories: None")
+	defer srv1.Close()
+	srv2 := fakeLLM(t, "BLOCKED: injection detected")
+	defer srv2.Close()
+
+	cfg := fmt.Sprintf(`{"models":[
+		{"name":"qwen","base_url":%q,"api_key":"k","model":"m","mode":"qwen-guard"},
+		{"name":"gpt","base_url":%q,"api_key":"k","model":"m","mode":"generic"}
+	]}`, srv1.URL, srv2.URL)
+	h := &guardHandler{}
+	if err := h.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.Execute(plugin.Request{ID: "1", Action: "check", Args: map[string]string{"text": "sneaky"}})
+	var pr map[string]interface{}
+	if err := json.Unmarshal([]byte(resp.Content), &pr); err != nil {
+		t.Fatalf("expected JSON, got %q", resp.Content)
+	}
+	if pr["send_to_llm"] != false {
+		t.Fatal("second model blocks should block overall")
+	}
+	msg, _ := pr["message"].(string)
+	if !strings.Contains(msg, "gpt") {
+		t.Fatalf("expected blocking model name in message, got %q", msg)
+	}
+}
+
 // --- Error handling ---
 
 func TestExecute_LLMError(t *testing.T) {
@@ -337,11 +450,10 @@ func TestExecute_LongText(t *testing.T) {
 	srv := fakeLLM(t, "SAFE")
 	defer srv.Close()
 	h := configureHandler(t, srv.URL, "generic", "", nil)
-	h.cfg.MaxInputChars = 10
+	h.models[0].MaxInputChars = 10
 
 	long := strings.Repeat("a", 100)
 	resp := h.Execute(plugin.Request{ID: "1", Action: "check", Args: map[string]string{"text": long}})
-	// Should pass through the original (untruncated) text on safe verdict.
 	if resp.Content != long {
 		t.Fatalf("expected original text passthrough, got len=%d", len(resp.Content))
 	}
